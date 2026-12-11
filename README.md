@@ -1,0 +1,8 @@
+# Mapa firmy – stránka v aplikaci Hermes
+
+Plugin pro desktopovou aplikaci Hermes. Přidá do levého menu položku **Mapa firmy**: kokpit celé firmy
+s přibližováním, stavem věcí a konverzacemi s Hermesem u každé části.
+
+- Data i stránku bere ze serveru Hermese (plugin `company-map`, `/api/plugins/company-map/*`).
+- Zdroj a popis: `/home/hermes/mapa-firmy` na serveru Hermese (`app/plugin.js` je hlavní kopie).
+- Úkol v Odoo: https://odoo.cockyna.cz/odoo/project.task/77
