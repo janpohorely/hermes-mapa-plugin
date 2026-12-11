@@ -5,21 +5,30 @@
  *   - Shows the cockpit of the whole company (built on the Hermes server from live data) in a
  *     sandboxed frame.
  *   - Holds the conversation with Hermes inside the map. A click on a conversation, or on "Nová
- *     konverzace", opens it in a panel on the right of the map. The user reads it there, writes,
- *     stops a reply, answers Hermes's questions and approvals. The map stays where it was: nothing
- *     navigates, no window and no tile opens.
+ *     konverzace", turns the map's own side block into that conversation. The user reads it there,
+ *     writes, stops a reply, answers Hermes's questions and approvals, and stretches the block to the
+ *     size that suits. The map stays where it was: nothing navigates, no window and no tile opens.
  *   - Keeps it fresh: while a map is on screen it asks the server to rebuild the data when they are
  *     older than the server's limit; the frame reloads on new data and keeps its zoom, position and
- *     open side panel.
+ *     side block (what it shows, the size the user gave it, what is typed and not sent).
  *   - Hands the frame the list of conversations (read live from the server every minute and after each
  *     finished reply) and tells it which conversation is open, so the map shows them at each area and
  *     thing and marks the open one.
  *   - Acts for the frame, which cannot leave its sandbox: opens an Odoo link in the browser and shows
  *     the frame's first script error as a toast.
  *
- * How the panel mirrors the app's own chat
- *   The panel is a second view of the same live conversation, not a copy of it. It talks to the
- *   gateway through host.request, the door the app's chat uses:
+ * Who draws what
+ *   The frame cannot reach the gateway and this plugin cannot draw inside the frame, so the work is
+ *   split. The mirror below holds the conversation (gateway calls and events) and tells every frame
+ *   its state in a `chat` message; the frame draws it in its side block and sends back what the user
+ *   does: chat-send, chat-stop, chat-approve, chat-answer, chat-close, chat-app, chat-draft. Each of
+ *   them carries the key of the conversation it was made in, so one that arrives late is dropped.
+ *   The settled transcript travels only when it changed; the state of the running turn travels with
+ *   every change. Titles and messages are kept in memory only, never written anywhere.
+ *
+ * How the block mirrors the app's own chat
+ *   The block is a second view of the same live conversation, not a copy of it. The mirror talks to
+ *   the gateway through host.request, the door the app's chat uses:
  *     session.resume {session_id: stored id}  wakes the conversation, or attaches to it when the
  *                                             app's chat already has it live, and returns the
  *                                             transcript plus the turn in flight
@@ -38,16 +47,18 @@
  *     - the terminal gateway: the live conversation has its own runtime id, which changes when it is
  *       released and woken again; `messages` are the rows to draw; the turn in flight is `inflight`.
  *     map → chat: a message sent here is a turn of the stored conversation; the app's chat shows it.
- *     chat → map: a turn started anywhere else begins with a message.start this panel did not ask
- *                 for; the panel then re-reads the conversation to show what was asked and follows
- *                 the reply.
+ *     chat → map: a turn started anywhere else begins with a message.start the mirror did not ask
+ *                 for; it then re-reads the conversation to show what was asked and follows the reply.
  *   A light check (every 5 s while Hermes works, every 15 s otherwise) catches what events cannot
  *   carry or what was missed: Hermes's questions and approvals, the end of a turn, a turn from
  *   another surface. After every turn the stored transcript replaces what was put together from the
- *   stream. The panel never closes the live conversation: the app's chat may be using it.
+ *   stream. The mirror never closes the live conversation: the app's chat may be using it.
  *
  * Several copies of the map can be on screen at once (the app's own split); every copy has its own
  * frame and all of them share the data, the timers, the remembered place and the open conversation.
+ *
+ * Links: the frame may ask to open an address only when it starts with one of LINK_PREFIXES (Odoo and
+ * the Shopify admin); any other link in a reply is shown as text.
  *
  * Data: the plugin's own backend on the Hermes server (~/.hermes/plugins/company-map)
  *   GET /page · GET /chats · GET /status · POST /refresh {force}
@@ -64,23 +75,22 @@
  */
 
 import * as sdk from '@hermes/plugin-sdk'
-import { Component, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const { Button, host, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA } = sdk
-const MessageText = sdk.MessageTextContent || null // the app's own renderer of a reply (markdown, code, links)
-const TextBox = sdk.Textarea || 'textarea'
 
 const ID = 'company-map'
 const ROUTE = '/mapa-firmy'
 const BOOT_MARK = '<!--__HOST_BOOT__-->' // placeholder in the page where the frame's token is written
-const ODOO_PREFIX = 'https://odoo.cockyna.cz/' // the only links the frame may ask to open
+const LINK_PREFIXES = ['https://odoo.cockyna.cz/', 'https://admin.shopify.com/'] // the only addresses the frame may ask to open
 const CHATS_EVERY_MS = 60_000
 const CHATS_AFTER_REPLY_MS = 6_000 // just past the server's own cache of the list
 const REFRESH_CHECK_MS = 600_000 // ask whether the data got older than the server's limit
 const STATUS_POLL_MS = 4_000 // while a rebuild runs
 const PANEL_KINDS = ['sub', 'item', 'problems', 'chats'] // side panels the frame may ask to have reopened
 const PANEL_TEXT_MAX = 120
+const BLOCK_PX_MAX = 10_000 // a remembered size of the side block beyond this is not a size
 const TIME_ZONE = 'Europe/Prague'
 
 // The conversation inside the map.
@@ -89,8 +99,8 @@ const RESUME_TIMEOUT_MS = 180_000 // waking a conversation on a cold backend tak
 const WATCH_RUNNING_MS = 5_000 // while Hermes works: its questions, and an end we did not hear
 const WATCH_IDLE_MS = 15_000 // otherwise: a turn started elsewhere whose start we did not hear
 const DELTA_FLUSH_MS = 80 // streamed text is drawn in batches, not letter by letter
-const ROWS_SHOWN = 40 // bubbles drawn at first; older ones on request
-const ROWS_STEP = 80
+const ROWS_SENT_MAX = 400 // settled rows handed to the frame; what is older stays in the app's chat
+const DRAFT_MAX = 20_000 // characters of an unsent message kept for a frame that loads again
 const LIVE_TOOLS_MAX = 200
 const NOTE_MAX = 240
 const GONE_CODE = 4001 // the terminal gateway no longer holds the live conversation under that runtime id
@@ -108,14 +118,6 @@ const MIRROR_EVENTS = [
 ]
 const CONTEXT_HEAD = /^Mapa firmy › [^\n]*\[mapa:[^\]\n]+\]/ // first line of a conversation started from the map
 const USER_KINDS = ['', 'user', 'steer', 'skill_invocation'] // display kinds drawn as the user's own bubble
-const CHAT_WIDTH = 'min(460px, 48%)'
-const CHAT_WIDTH_WIDE = 'min(780px, 64%)'
-const APPROVAL_LABELS = {
-  once: 'Povolit jednou',
-  session: 'Povolit pro tuhle konverzaci',
-  always: 'Povolit vždy',
-  deny: 'Zamítnout'
-}
 
 function errorText(error) {
   return error instanceof Error ? error.message : error && typeof error.message === 'string' ? error.message : String(error)
@@ -163,7 +165,7 @@ function partsText(content) {
 }
 
 /**
- * The gateway's rows as the panel draws them: the user's and Hermes's bubbles, with every run of tool
+ * The gateway's rows as the map draws them: the user's and Hermes's bubbles, with every run of tool
  * calls folded into one line. Rows without text (a step that only called tools) are dropped.
  * Meant for display rows ({role, text, name}); stored rows ({role, content, tool_name}) are read too,
  * for a gateway that did not send the display ones.
@@ -315,7 +317,7 @@ function isGone(error) {
 export function createMirror({ request, onChange }) {
   const blank = () => ({
     open: false,
-    key: 0, // changes whenever another conversation takes the panel
+    key: 0, // changes whenever another conversation takes the block
     storedId: null, // the durable id; null until a new conversation is created by its first message
     runtimeId: null, // the id of the live conversation in the gateway; changes when it is released and woken again
     title: '',
@@ -334,7 +336,7 @@ export function createMirror({ request, onChange }) {
   })
 
   let s = blank()
-  let generation = 0 // answers that belong to a conversation the panel has left are dropped by this
+  let generation = 0 // answers that belong to a conversation the map has left are dropped by this
   let expectStart = false // our own message is on its way: its message.start needs no re-read
   let baseline = null // the conversation's move mark at the last light check
   let answering = false // answers are being handed over: a snapshot taken meanwhile still lists the questions
@@ -389,7 +391,7 @@ export function createMirror({ request, onChange }) {
       syncQueued = true
       queue(() => {
         if (mine !== generation) {
-          return null // asked for a conversation the panel has left
+          return null // asked for a conversation the map has left
         }
 
         syncQueued = false
@@ -399,7 +401,7 @@ export function createMirror({ request, onChange }) {
     }
   }
 
-  /** One snapshot of the conversation; null when the panel has moved on meanwhile. */
+  /** One snapshot of the conversation; null when the map has moved on meanwhile. */
   async function read(full) {
     const mine = generation
     // The parameters the app's own chat sends; a full read also asks for the rows to draw.
@@ -441,7 +443,7 @@ export function createMirror({ request, onChange }) {
       patch.live = live
 
       if (written.length > live.text.length + buffered.length) {
-        // text written while nobody here was listening (the panel attached in the middle of a reply)
+        // text written while nobody here was listening (the map attached in the middle of a reply)
         buffered = ''
         patch.live = { text: written, tools: live.tools }
       }
@@ -533,7 +535,7 @@ export function createMirror({ request, onChange }) {
     }
   }
 
-  /** A gateway event. Everything that is not about the conversation in the panel is ignored. */
+  /** A gateway event. Everything that is not about the conversation held in the map is ignored. */
   function onEvent(event) {
     if (!s.open || !s.runtimeId || !event || event.session_id !== s.runtimeId) {
       return
@@ -813,11 +815,12 @@ const token = Math.random().toString(36).slice(2) + Date.now().toString(36) // p
 const store = { html: null, dataAt: null, building: false, error: null, loading: true }
 const listeners = new Set()
 let version = 0
-const frames = new Map() // mounted <iframe> → { ready, errorShown }
+const frames = new Map() // mounted <iframe> → { ready, errorShown, rows: the settled transcript it was last sent }
 let mounts = 0 // copies of the map on screen
 let chats = null // last conversations payload
 let chatsErrorShown = false // one toast per outage is enough
-let place = { view: null, layer: null, panel: null } // where the user is on the map; written into every new frame
+let place = { view: null, layer: null, panel: null, block: null } // where the user is on the map; written into every new frame
+let draft = { key: 0, text: '' } // typed into the held conversation and not sent; in memory only, for a frame that loads again
 let statusTimer = null
 let chatsTimer = null
 let refreshTimer = null
@@ -844,8 +847,8 @@ function getVersion() {
 const mirror = createMirror({
   request: (method, params, timeoutMs) => host.request(method, params, timeoutMs),
   onChange: () => {
-    emit({})
     sendActive()
+    sendChat()
   }
 })
 
@@ -976,7 +979,7 @@ function onReplyFinished() {
 
 /** The page with our token and the user's place written in, so it knows it is framed, whom to trust and where to open. */
 function framedDoc(html) {
-  const boot = JSON.stringify({ token, view: place.view, layer: place.layer, panel: place.panel }).replace(/</g, '\\u003c')
+  const boot = JSON.stringify({ token, view: place.view, layer: place.layer, panel: place.panel, block: place.block }).replace(/</g, '\\u003c')
 
   return html.replace(BOOT_MARK, `<script>window.__MAPA_HOST__=${boot}</script>`)
 }
@@ -1006,7 +1009,20 @@ function cleanPanel(panel) {
   return { kind: panel.kind, path: text(panel.path), id: text(panel.id), chats: Boolean(panel.chats) }
 }
 
-/** Zoom, position, layer and open side panel, as the frame reports them. */
+/** The side block as the frame reports it: whether it shows the conversation, which side it stands on, and the sizes the user stretched it to. */
+function cleanBlock(block) {
+  if (!block || typeof block !== 'object') {
+    return null
+  }
+
+  const px = value => typeof value === 'number' && value > 0 && value <= BLOCK_PX_MAX
+  const size = value => (value && px(value.w) && px(value.h) ? { w: Math.round(value.w), h: Math.round(value.h) } : null)
+  const sizes = block.sizes && typeof block.sizes === 'object' ? block.sizes : {}
+
+  return { chat: Boolean(block.chat), side: block.side === 'left' ? 'left' : 'right', sizes: { panel: size(sizes.panel), chat: size(sizes.chat) } }
+}
+
+/** Zoom, position, layer, open side panel and the block's size, as the frame reports them. */
 function rememberPlace(message) {
   const view = message.view
 
@@ -1014,7 +1030,8 @@ function rememberPlace(message) {
     place = {
       view: { k: view.k, x: Number(view.x) || 0, y: Number(view.y) || 0 },
       layer: typeof message.layer === 'string' ? message.layer : null,
-      panel: cleanPanel(message.panel)
+      panel: cleanPanel(message.panel),
+      block: cleanBlock(message.block)
     }
   }
 }
@@ -1025,7 +1042,7 @@ function activeAtom() {
   return host.state && host.state.focusedStoredSessionId ? host.state.focusedStoredSessionId : null
 }
 
-/** The conversation open in the map's own panel, else the one open in the app's chat. */
+/** The conversation held in the map's own block, else the one open in the app's chat. */
 function activeMessage() {
   const held = mirror.getState()
   const atom = activeAtom()
@@ -1046,7 +1063,7 @@ function sendActive() {
 
 // ── what the frame asks for ──────────────────────────────────────────────────
 
-/** The app's own chat: on ⌘-click (a tab), from the panel's "V chatu" button, or when this app cannot talk to the gateway. */
+/** The app's own chat: on ⌘-click (a tab), from the block's "V chatu" button, or when this app cannot talk to the gateway. */
 async function openInApp(id, options) {
   try {
     await host.openSession(id, options)
@@ -1058,13 +1075,17 @@ async function openInApp(id, options) {
 const canMirror = () => typeof host.request === 'function'
 
 function openChat(id, inTab) {
+  const held = mirror.getState()
+
   if (inTab) {
     void openInApp(id, { intent: 'tab' })
-  } else if (canMirror()) {
-    mirror.open(id, titleOf(id))
-  } else {
+  } else if (!canMirror()) {
     host.notify({ kind: 'info', message: 'Tahle verze aplikace neumí konverzaci přímo v mapě, otevírám ji v běžném chatu.' })
     void openInApp(id, { intent: 'in-place' })
+  } else if (held.open && held.storedId === id && !held.loadError) {
+    sendChat() // already held: the frames are told again, nothing is read twice
+  } else {
+    mirror.open(id, titleOf(id))
   }
 }
 
@@ -1077,8 +1098,116 @@ function newChat(text) {
 }
 
 function openLink(url) {
-  if (url.startsWith(ODOO_PREFIX)) {
+  if (LINK_PREFIXES.some(prefix => url.startsWith(prefix))) {
     void os.openExternal(url)
+  }
+}
+
+// ── the conversation, as the frames draw it ──────────────────────────────────
+
+function stepsText(count) {
+  return `${count} ${count === 1 ? 'krok' : count < 5 ? 'kroky' : 'kroků'}`
+}
+
+/** What Hermes is doing right now, in one line. */
+function liveToolsLine(tools) {
+  const current = [...tools].reverse().find(tool => !tool.done) || tools[tools.length - 1]
+  const detail = current.context ? ` · ${current.context}` : ''
+
+  return `⚙ ${current.name}${detail}${tools.length > 1 ? ` (${stepsText(tools.length)})` : ''}`
+}
+
+/** Everything about the held conversation except its settled transcript. */
+function chatState() {
+  const held = mirror.getState()
+
+  if (!held.open) {
+    return { open: false }
+  }
+
+  return {
+    open: true,
+    key: held.key,
+    id: held.storedId,
+    isNew: !held.storedId,
+    title: held.title,
+    about: held.context ? contextLabel(held.context) : null, // a new conversation: the thing on the map it is about
+    loading: held.loading,
+    running: held.running,
+    sending: held.sending,
+    loadError: held.loadError,
+    error: held.error,
+    approval: held.approval,
+    questions: held.questions,
+    otherRequest: held.otherRequest,
+    pending: held.pendingUser ? userRow(held.pendingUser) : null,
+    live: held.live ? { text: held.live.text, note: held.live.tools.length ? liveToolsLine(held.live.tools) : '' } : null,
+    cut: Math.max(0, held.rows.length - ROWS_SENT_MAX),
+    draft: draft.key === held.key ? draft.text : ''
+  }
+}
+
+/** Tell one frame the conversation. The settled transcript goes along only when this frame has not got it yet. */
+function chatTo(element, state) {
+  const held = mirror.getState()
+  const rows = held.open ? held.rows : null
+  const message = { type: 'chat', state: chatState() }
+
+  if (rows && state.rows !== rows) {
+    message.rows = rows.slice(-ROWS_SENT_MAX)
+  }
+
+  state.rows = rows
+  toFrame(element, message)
+}
+
+function sendChat() {
+  for (const [element, state] of frames) {
+    if (state.ready) {
+      chatTo(element, state)
+    }
+  }
+}
+
+/** What the user did in the conversation drawn in a frame. One made in a conversation the map no longer holds is dropped. */
+function onChatMessage(element, message) {
+  const held = mirror.getState()
+
+  if (!held.open || message.key !== held.key) {
+    return
+  }
+
+  if (message.type === 'chat-send' && typeof message.text === 'string') {
+    const { key, text } = message
+
+    draft = { key, text: '' }
+    void mirror.send(text).then(sent => {
+      if (!sent) {
+        toFrame(element, { type: 'chat-sent', ok: false, key, text }) // not taken: the text goes back into the box
+      }
+    })
+  } else if (message.type === 'chat-draft' && typeof message.text === 'string') {
+    draft = { key: held.key, text: message.text.slice(0, DRAFT_MAX) }
+  } else if (message.type === 'chat-stop') {
+    void mirror.stop()
+  } else if (message.type === 'chat-approve' && held.approval && held.approval.choices.includes(message.choice)) {
+    void mirror.approve(message.choice)
+  } else if (message.type === 'chat-answer' && held.questions && message.answers && typeof message.answers === 'object') {
+    const answers = {}
+
+    for (const item of held.questions.items) {
+      const value = message.answers[item.qid]
+
+      if (typeof value === 'string' && value) {
+        answers[item.qid] = value
+      }
+    }
+
+    void mirror.answer(answers)
+  } else if (message.type === 'chat-close') {
+    mirror.close()
+  } else if (message.type === 'chat-app' && held.storedId) {
+    void openInApp(held.storedId, { intent: 'in-place', awaitHydration: true, forceResume: true })
   }
 }
 
@@ -1116,6 +1245,8 @@ function onMessage(event) {
     }
 
     toFrame(element, activeMessage())
+    state.rows = null // a frame that loaded again has no transcript
+    chatTo(element, state)
   } else if (message.type === 'view') {
     rememberPlace(message)
   } else if (message.type === 'open' && typeof message.id === 'string') {
@@ -1130,6 +1261,8 @@ function onMessage(event) {
     // Nobody sees the frame's console, so its first error is shown here.
     state.errorShown = true
     host.notify({ kind: 'error', message: `Mapa firmy: chyba na stránce (${message.message.slice(0, 200)})` })
+  } else if (typeof message.type === 'string' && message.type.startsWith('chat-')) {
+    onChatMessage(element, message)
   }
 }
 
@@ -1144,406 +1277,18 @@ function useFrame() {
     held.current = element
 
     if (element) {
-      frames.set(element, { ready: false, errorShown: false })
+      frames.set(element, { ready: false, errorShown: false, rows: null })
     }
   })
 
   return attach.current
 }
 
-// ── the conversation panel ───────────────────────────────────────────────────
+// ── the page ─────────────────────────────────────────────────────────────────
 
 const MUTED = 'var(--ui-text-secondary)'
 const STRONG = 'var(--ui-text-primary)'
 const LINE = '1px solid var(--ui-stroke-secondary)'
-const TINT = 'color-mix(in srgb, currentColor 8%, transparent)' // follows the app's theme without naming its colours
-const SMALL = { fontSize: '11.5px', color: MUTED, overflowWrap: 'anywhere' }
-const BOX = { border: LINE, borderRadius: '8px', padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }
-
-/** A reply through the app's own text renderer; plain text when the app has none or it fails outside a chat. */
-class ReplyText extends Component {
-  constructor(props) {
-    super(props)
-    this.state = { plain: !MessageText }
-  }
-
-  static getDerivedStateFromError() {
-    return { plain: true }
-  }
-
-  render() {
-    return this.state.plain
-      ? jsx('div', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }, children: this.props.text })
-      : jsx(MessageText, { text: this.props.text })
-  }
-}
-
-function stepsText(count) {
-  return `${count} ${count === 1 ? 'krok' : count < 5 ? 'kroky' : 'kroků'}`
-}
-
-function rowView(row, key) {
-  if (row.kind === 'user') {
-    return jsxs(
-      'div',
-      {
-        style: { alignSelf: 'flex-end', maxWidth: '88%', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '3px' },
-        children: [
-          row.context ? jsx('div', { style: SMALL, title: row.context, children: `Z mapy: ${contextLabel(row.context)}` }) : null,
-          row.text
-            ? jsx('div', {
-                style: { background: TINT, borderRadius: '10px', padding: '6px 10px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
-                children: row.text
-              })
-            : null
-        ]
-      },
-      key
-    )
-  }
-
-  if (row.kind === 'assistant') {
-    return jsx('div', { style: { minWidth: 0, overflowWrap: 'anywhere' }, children: jsx(ReplyText, { text: row.text }) }, key)
-  }
-
-  if (row.kind === 'tools') {
-    const names = row.names.slice(0, 3).join(', ') + (row.names.length > 3 ? ' …' : '')
-
-    return jsx('div', { style: SMALL, title: row.names.join(', '), children: `⚙ ${stepsText(row.count)} Hermese · ${names}` }, key)
-  }
-
-  return jsx('div', { style: { ...SMALL, fontStyle: 'italic' }, children: row.text }, key)
-}
-
-/** What Hermes is doing right now, in one line. */
-function liveToolsLine(tools) {
-  const current = [...tools].reverse().find(tool => !tool.done) || tools[tools.length - 1]
-  const detail = current.context ? ` · ${current.context}` : ''
-
-  return `⚙ ${current.name}${detail}${tools.length > 1 ? ` (${stepsText(tools.length)})` : ''}`
-}
-
-/** The answer to one question as the gateway takes it: plain text, or a JSON list when several may be picked. */
-function answerOf(item, staged) {
-  const picked = staged && Array.isArray(staged.choices) ? staged.choices : []
-  const own = staged && typeof staged.text === 'string' ? staged.text.trim() : ''
-
-  if (item.multi) {
-    const all = [...picked, ...(own ? [own] : [])]
-
-    return all.length ? JSON.stringify(all) : ''
-  }
-
-  return own || picked[0] || ''
-}
-
-function ChatPanel() {
-  const m = mirror.getState()
-  const [draft, setDraft] = useState('')
-  const [wide, setWide] = useState(false)
-  const [shown, setShown] = useState(ROWS_SHOWN)
-  const [staged, setStaged] = useState({}) // answers to Hermes's questions before they are sent
-  const scroller = useRef(null)
-  const atEnd = useRef(true) // the user is reading the end: keep it in view while the reply grows
-
-  // Another conversation took the panel: it starts with its own draft, length and answers.
-  useEffect(() => {
-    setDraft('')
-    setShown(ROWS_SHOWN)
-    setStaged({})
-    atEnd.current = true
-  }, [m.key])
-
-  useEffect(() => {
-    const element = scroller.current
-
-    if (element && atEnd.current) {
-      element.scrollTop = element.scrollHeight
-    }
-  })
-
-  if (!m.open) {
-    return null
-  }
-
-  const sendDraft = async () => {
-    const text = draft.trim()
-
-    if (!text || m.sending || m.running || m.loading) {
-      return
-    }
-
-    setDraft('')
-    atEnd.current = true
-
-    if (!(await mirror.send(text))) {
-      setDraft(now => now || text) // not sent: the text comes back
-    }
-  }
-
-  const stage = (qid, change) => setStaged(now => ({ ...now, [qid]: { choices: [], text: '', ...now[qid], ...change } }))
-
-  const pick = (item, choice) => {
-    const picked = staged[item.qid] && Array.isArray(staged[item.qid].choices) ? staged[item.qid].choices : []
-
-    stage(item.qid, {
-      choices: item.multi ? (picked.includes(choice) ? picked.filter(one => one !== choice) : [...picked, choice]) : [choice]
-    })
-  }
-
-  const sendAnswers = skipRest => {
-    const answers = {}
-
-    for (const item of m.questions.items) {
-      answers[item.qid] = answerOf(item, staged[item.qid])
-    }
-
-    if (skipRest || m.questions.items.every(item => answers[item.qid])) {
-      setStaged({})
-      void mirror.answer(answers)
-    }
-  }
-
-  const header = jsxs('div', {
-    style: { display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto', padding: '6px 8px 6px 12px', borderBottom: LINE },
-    children: [
-      jsxs('div', {
-        style: { flex: '1 1 auto', minWidth: 0 },
-        children: [
-          jsx('div', {
-            style: { fontWeight: 600, color: STRONG, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
-            title: m.title,
-            children: m.title || 'Konverzace'
-          }),
-          jsx('div', {
-            style: SMALL,
-            children: m.loading
-              ? 'načítám…'
-              : m.running || m.sending
-                ? 'Hermes pracuje…'
-                : m.storedId
-                  ? 'stejná konverzace jako v běžném chatu'
-                  : 'vznikne první zprávou'
-          })
-        ]
-      }),
-      jsxs('div', {
-        style: { display: 'flex', gap: '4px', flex: '0 0 auto', whiteSpace: 'nowrap' },
-        children: [
-          jsx(Button, {
-            size: 'xs',
-            variant: 'ghost',
-            disabled: !m.storedId,
-            title: 'Otevřít tuhle konverzaci v běžném chatu',
-            onClick: () => void openInApp(m.storedId, { intent: 'in-place', awaitHydration: true, forceResume: true }),
-            children: 'V chatu ↗'
-          }),
-          jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => setWide(now => !now), children: wide ? 'Užší' : 'Širší' }),
-          jsx(Button, {
-            size: 'xs',
-            variant: 'ghost',
-            title: 'Zavřít konverzaci, mapa zůstane',
-            onClick: () => mirror.close(),
-            children: '✕'
-          })
-        ]
-      })
-    ]
-  })
-
-  const older = m.rows.length - shown
-  const live = m.live
-  const transcript = jsxs('div', {
-    ref: scroller,
-    onScroll: event => {
-      const element = event.currentTarget
-
-      atEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80
-    },
-    style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '10px' },
-    children: [
-      older > 0
-        ? jsx(Button, {
-            size: 'xs',
-            variant: 'ghost',
-            onClick: () => {
-              atEnd.current = false
-              setShown(now => now + ROWS_STEP)
-            },
-            children: `Ukázat starší (${older})`
-          })
-        : null,
-      m.loading ? jsx('div', { style: SMALL, children: 'Načítám konverzaci…' }) : null,
-      m.loadError ? jsx('div', { className: 'text-ds-warning', style: { fontSize: '12px' }, children: m.loadError }) : null,
-      !m.storedId && !m.pendingUser
-        ? jsx('div', {
-            style: SMALL,
-            title: m.context || '',
-            children: m.context
-              ? `Nová konverzace k: ${contextLabel(m.context)}. Napiš, co potřebuješ. Hermes s tím dostane i údaje z mapy a konverzace se u té věci na mapě objeví.`
-              : 'Nová konverzace. Napiš, co potřebuješ.'
-          })
-        : null,
-      ...m.rows.slice(-shown).map((row, index) => rowView(row, `row-${index}`)),
-      m.pendingUser ? rowView(userRow(m.pendingUser), 'pending') : null,
-      live && live.tools.length ? jsx('div', { style: SMALL, children: liveToolsLine(live.tools) }) : null,
-      live && live.text
-        ? jsx('div', { style: { minWidth: 0, overflowWrap: 'anywhere' }, children: jsx(ReplyText, { text: live.text }) })
-        : null,
-      (m.running || m.sending) && !(live && live.text) ? jsx('div', { style: SMALL, children: 'Hermes píše…' }) : null
-    ]
-  })
-
-  const approval = m.approval
-    ? jsxs('div', {
-        style: BOX,
-        children: [
-          jsx('div', { style: { fontWeight: 600, color: STRONG }, children: 'Hermes žádá o povolení' }),
-          m.approval.description ? jsx('div', { style: { overflowWrap: 'anywhere' }, children: m.approval.description }) : null,
-          m.approval.command
-            ? jsx('div', {
-                style: { fontFamily: 'var(--font-mono, monospace)', fontSize: '11.5px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '7.5em', overflowY: 'auto' },
-                children: m.approval.command
-              })
-            : null,
-          jsx('div', {
-            style: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
-            children: m.approval.choices.map(choice =>
-              jsx(
-                Button,
-                {
-                  size: 'xs',
-                  variant: choice === 'once' ? 'default' : 'ghost',
-                  onClick: () => void mirror.approve(choice),
-                  children: APPROVAL_LABELS[choice] || choice
-                },
-                choice
-              )
-            )
-          })
-        ]
-      })
-    : null
-
-  const questions = m.questions
-    ? jsxs('div', {
-        style: BOX,
-        children: [
-          jsx('div', { style: { fontWeight: 600, color: STRONG }, children: 'Hermes se ptá' }),
-          ...m.questions.items.map(item => {
-            const mine = staged[item.qid] || { choices: [], text: '' }
-
-            return jsxs(
-              'div',
-              {
-                style: { display: 'flex', flexDirection: 'column', gap: '5px' },
-                children: [
-                  jsx('div', { style: { overflowWrap: 'anywhere' }, children: item.question }),
-                  item.choices.length
-                    ? jsx('div', {
-                        style: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
-                        children: item.choices.map(choice =>
-                          jsx(
-                            Button,
-                            {
-                              size: 'xs',
-                              variant: mine.choices.includes(choice) ? 'default' : 'ghost',
-                              onClick: () => pick(item, choice),
-                              children: choice
-                            },
-                            choice
-                          )
-                        )
-                      })
-                    : null,
-                  jsx('input', {
-                    type: 'text',
-                    value: mine.text,
-                    placeholder: item.choices.length ? 'nebo vlastní odpověď' : 'odpověď',
-                    onChange: event => stage(item.qid, { text: event.target.value }),
-                    style: { border: LINE, borderRadius: '6px', padding: '4px 8px', background: 'transparent', color: 'inherit', font: 'inherit' }
-                  })
-                ]
-              },
-              item.qid
-            )
-          }),
-          jsxs('div', {
-            style: { display: 'flex', gap: '6px' },
-            children: [
-              jsx(Button, { size: 'xs', onClick: () => sendAnswers(false), children: 'Odeslat odpověď' }),
-              jsx(Button, { size: 'xs', variant: 'ghost', title: 'Co není vyplněné, odejde jako přeskočené', onClick: () => sendAnswers(true), children: 'Přeskočit' })
-            ]
-          })
-        ]
-      })
-    : null
-
-  const other = m.otherRequest
-    ? jsx('div', {
-        style: { ...BOX, ...SMALL },
-        children: 'Hermes čeká na zadání, které jde vyplnit jen v běžném chatu (tlačítko „V chatu“ nahoře).'
-      })
-    : null
-
-  const composer = jsxs('div', {
-    style: { flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px 12px 10px', borderTop: LINE },
-    children: [
-      approval,
-      questions,
-      other,
-      m.error ? jsx('div', { className: 'text-ds-warning', style: { fontSize: '12px', overflowWrap: 'anywhere' }, children: m.error }) : null,
-      jsx(
-        TextBox,
-        {
-          value: draft,
-          rows: 3,
-          autoFocus: true,
-          placeholder: m.storedId ? 'Napiš Hermesovi… (Enter odešle, Shift+Enter nový řádek)' : 'Napiš, co s tím potřebuješ…',
-          onChange: event => setDraft(event.target.value),
-          onKeyDown: event => {
-            if (event.key === 'Enter' && !event.shiftKey && !(event.nativeEvent && event.nativeEvent.isComposing)) {
-              event.preventDefault()
-              void sendDraft()
-            }
-          },
-          style: { width: '100%', resize: 'none', fontSize: '13px' }
-        },
-        `box-${m.key}`
-      ),
-      jsxs('div', {
-        style: { display: 'flex', alignItems: 'center', gap: '6px' },
-        children: [
-          jsx('span', { style: { flex: '1 1 auto' } }),
-          m.running ? jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => void mirror.stop(), children: 'Zastavit' }) : null,
-          jsx(Button, {
-            size: 'xs',
-            disabled: !draft.trim() || m.sending || m.running || m.loading,
-            title: m.running ? 'Počkej, až Hermes dopíše, nebo odpověď zastav' : '',
-            onClick: () => void sendDraft(),
-            children: 'Odeslat'
-          })
-        ]
-      })
-    ]
-  })
-
-  return jsxs('div', {
-    style: {
-      flex: `0 0 ${wide ? CHAT_WIDTH_WIDE : CHAT_WIDTH}`,
-      minWidth: 0,
-      minHeight: 0,
-      display: 'flex',
-      flexDirection: 'column',
-      borderLeft: LINE,
-      fontSize: '13px',
-      color: STRONG
-    },
-    children: [header, transcript, composer]
-  })
-}
-
-// ── the page ─────────────────────────────────────────────────────────────────
 
 const timeFormat = new Intl.DateTimeFormat('cs-CZ', {
   timeZone: TIME_ZONE,
@@ -1553,7 +1298,7 @@ const timeFormat = new Intl.DateTimeFormat('cs-CZ', {
   minute: '2-digit'
 })
 
-/** One copy of the map with the conversation panel on its right. */
+/** One copy of the map. The conversation is drawn by the map itself, in its side block. */
 function MapPage() {
   useSyncExternalStore(subscribe, getVersion)
 
@@ -1611,7 +1356,7 @@ function MapPage() {
         title: 'Mapa firmy',
         sandbox: 'allow-scripts',
         srcDoc: doc,
-        style: { flex: '1 1 auto', minWidth: 0, minHeight: 0, height: '100%', border: 0, display: 'block' }
+        style: { flex: '1 1 auto', minWidth: 0, minHeight: 0, width: '100%', border: 0, display: 'block' }
       })
     : jsx('div', {
         style: { flex: '1 1 auto', padding: '24px', fontSize: '13px', color: MUTED },
@@ -1620,13 +1365,7 @@ function MapPage() {
 
   return jsxs('div', {
     style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 },
-    children: [
-      bar,
-      jsxs('div', {
-        style: { display: 'flex', flex: '1 1 auto', minHeight: 0, minWidth: 0 },
-        children: [map, jsx(ChatPanel, {})]
-      })
-    ]
+    children: [bar, map]
   })
 }
 
@@ -1662,7 +1401,7 @@ export default {
       }
     ])
 
-    // Without events the panel still follows the conversation through its checks, only a few seconds late.
+    // Without events the mirror still follows the conversation through its checks, only a few seconds late.
     if (typeof ctx.onEvent === 'function') {
       for (const type of MIRROR_EVENTS) {
         ctx.onEvent(type, event => {
