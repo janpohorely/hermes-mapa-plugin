@@ -10,7 +10,7 @@
  *     size that suits. The map stays where it was: nothing navigates, no window and no tile opens.
  *   - Keeps it fresh: while a map is on screen it asks the server to rebuild the data when they are
  *     older than the server's limit; the frame reloads on new data and keeps its zoom, position and
- *     side block (what it shows, the size the user gave it, what is typed and not sent).
+ *     side block (what it shows, the size and place the user gave it, what is typed and not sent).
  *   - Hands the frame the list of conversations (read live from the server every minute and after each
  *     finished reply) and tells it which conversation is open, so the map shows them at each area and
  *     thing and marks the open one.
@@ -1009,7 +1009,7 @@ function cleanPanel(panel) {
   return { kind: panel.kind, path: text(panel.path), id: text(panel.id), chats: Boolean(panel.chats) }
 }
 
-/** The side block as the frame reports it: whether it shows the conversation, which side it stands on, and the sizes the user stretched it to. */
+/** The side block as the frame reports it: whether it shows the conversation, which side it stands on, and the size and place the user gave it. */
 function cleanBlock(block) {
   if (!block || typeof block !== 'object') {
     return null
@@ -1019,7 +1019,10 @@ function cleanBlock(block) {
   const size = value => (value && px(value.w) && px(value.h) ? { w: Math.round(value.w), h: Math.round(value.h) } : null)
   const sizes = block.sizes && typeof block.sizes === 'object' ? block.sizes : {}
 
-  return { chat: Boolean(block.chat), side: block.side === 'left' ? 'left' : 'right', sizes: { panel: size(sizes.panel), chat: size(sizes.chat) } }
+  const coordinate = value => typeof value === 'number' && Math.abs(value) <= BLOCK_PX_MAX
+  const at = block.at && coordinate(block.at.x) && coordinate(block.at.y) ? { x: Math.round(block.at.x), y: Math.round(block.at.y) } : null
+
+  return { chat: Boolean(block.chat), side: block.side === 'left' ? 'left' : 'right', at, sizes: { panel: size(sizes.panel), chat: size(sizes.chat) } }
 }
 
 /** Zoom, position, layer, open side panel and the block's size, as the frame reports them. */
