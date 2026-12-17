@@ -1011,6 +1011,34 @@ function onLinkClicked() {
   }
 }
 
+/**
+ * A map link in Hermes's chat ([Obaly a kreativa](#/mapa-firmy?node=…)). The chat's markdown gives every link
+ * target="_blank", and the app refuses new windows, so a plain click on it does nothing. Take the click before
+ * the anchor does and move the app there; the same link clicked again (the address does not change) still flies.
+ */
+function onChatLinkClick(event) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+    return
+  }
+
+  const anchor = event.target && typeof event.target.closest === 'function' ? event.target.closest('a[href]') : null
+  const href = anchor ? anchor.getAttribute('href') || '' : ''
+
+  if (href !== `#${ROUTE}` && !href.startsWith(`#${ROUTE}?`)) {
+    return
+  }
+
+  event.preventDefault()
+
+  if (window.location.hash === href) {
+    onLinkClicked()
+  } else if (typeof host.navigate === 'function') {
+    host.navigate(href.slice(1)) // also fronts the page when the map stands behind a tile; the open copies hear the hash change
+  } else {
+    window.location.hash = href
+  }
+}
+
 /** The page with our token and the user's place written in, so it knows it is framed, whom to trust and where to open. */
 function framedDoc(html, focus = null) {
   const boot = JSON.stringify({ token, view: place.view, layer: place.layer, panel: place.panel, block: place.block, focus }).replace(/</g, '\\u003c')
@@ -1425,6 +1453,11 @@ export default {
   register(ctx) {
     rest = ctx.rest
     os = ctx.os
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('click', onChatLinkClick, true) // before the chat's own link handling
+      ctx.onDispose(() => document.removeEventListener('click', onChatLinkClick, true))
+    }
 
     ctx.registerMany([
       {
