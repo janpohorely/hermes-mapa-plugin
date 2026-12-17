@@ -90,6 +90,8 @@ const REFRESH_CHECK_MS = 600_000 // ask whether the data got older than the serv
 const STATUS_POLL_MS = 4_000 // while a rebuild runs
 const PANEL_KINDS = ['sub', 'item', 'problems', 'chats'] // side panels the frame may ask to have reopened
 const PANEL_TEXT_MAX = 120
+const LINK_KEYS = ['item', 'node', 'area'] // #/mapa-firmy?item=task:91 · ?node=marketing/obaly · ?area=marketing, as in Hermes's replies
+const LINK_TEXT_MAX = 160
 const BLOCK_PX_MAX = 10_000 // a remembered size of the side block beyond this is not a size
 const TIME_ZONE = 'Europe/Prague'
 
@@ -942,6 +944,7 @@ function pollStatus() {
 /** Runs while at least one copy of the map is on screen. */
 function start() {
   window.addEventListener('message', onMessage)
+  window.addEventListener('hashchange', onLinkClicked)
   void loadPage().then(() => askRefresh(false))
   void loadChats()
   chatsTimer = setInterval(loadChats, CHATS_EVERY_MS)
@@ -955,6 +958,7 @@ function start() {
 
 function stop() {
   window.removeEventListener('message', onMessage)
+  window.removeEventListener('hashchange', onLinkClicked)
   clearInterval(chatsTimer)
   clearInterval(refreshTimer)
   clearTimeout(statusTimer)
@@ -977,9 +981,39 @@ function onReplyFinished() {
 
 // ── the frames ───────────────────────────────────────────────────────────────
 
+/** What a link into the map asks to show: the first of item, node, area in the app's address (#/mapa-firmy?…), or null. */
+function linkTarget() {
+  const [path, search = ''] = String(window.location.hash || '').replace(/^#/, '').split('?')
+
+  if (path !== ROUTE) {
+    return null
+  }
+
+  const params = new URLSearchParams(search)
+
+  for (const key of LINK_KEYS) {
+    const value = params.get(key)
+
+    if (value && value.length <= LINK_TEXT_MAX) {
+      return { [key]: value }
+    }
+  }
+
+  return null
+}
+
+/** A link was clicked while the map is open: the open copies fly there. A copy still loading got it in its boot. */
+function onLinkClicked() {
+  const target = linkTarget()
+
+  if (target) {
+    toFrames({ type: 'focus', focus: target })
+  }
+}
+
 /** The page with our token and the user's place written in, so it knows it is framed, whom to trust and where to open. */
-function framedDoc(html) {
-  const boot = JSON.stringify({ token, view: place.view, layer: place.layer, panel: place.panel, block: place.block }).replace(/</g, '\\u003c')
+function framedDoc(html, focus = null) {
+  const boot = JSON.stringify({ token, view: place.view, layer: place.layer, panel: place.panel, block: place.block, focus }).replace(/</g, '\\u003c')
 
   return html.replace(BOOT_MARK, `<script>window.__MAPA_HOST__=${boot}</script>`)
 }
@@ -1319,8 +1353,21 @@ function MapPage() {
     }
   }, [])
 
+  // A copy opened by a link shows that thing once; a frame rebuilt later for new data keeps the user's own place.
+  const link = useRef(undefined)
+
+  if (link.current === undefined) {
+    link.current = linkTarget()
+  }
+
   // Rebuilt only for new data or a new copy, so the frame does not reload on every status change.
-  const doc = useMemo(() => (store.html ? framedDoc(store.html) : null), [store.html])
+  const doc = useMemo(() => (store.html ? framedDoc(store.html, link.current) : null), [store.html])
+
+  useEffect(() => {
+    if (doc) {
+      link.current = null
+    }
+  }, [doc])
 
   const bar = jsxs('div', {
     style: {
